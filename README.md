@@ -408,6 +408,73 @@ bash scripts/train_zero1.sh 8 task=libero_uncond_2cam224_1e-4 max_steps=20000
 Exhausted disk quota surfaces as `OSError: [Errno 122] Disk quota exceeded`
 while a checkpoint is being written; see `docs/fastwam_train_zh.md` §11.
 
+### 3) Training with delta actions
+
+FastWAM does **not** convert actions by itself: it trains on the dataset's
+`action` column as-is (after optional transforms and normalization). LIBERO
+already stores delta EEF pose + absolute gripper, RoboTwin stores absolute joint
+targets, and the `configs/data/autogen_*.yaml` generated for custom datasets keep
+the dataset's native semantics (`delta_action_dims: null`,
+`action_state_transforms: null`).
+
+If your dataset stores **absolute** actions but your controller consumes
+**incremental** ones, enable delta actions when generating the training config:
+
+```bash
+# Convert pose dims 0-5; gripper / wrench stay absolute (default)
+bash scripts/train_custom.sh --dataset ./data/my_ds --gpus 8 --delta-action
+
+# Convert only selected dims
+bash scripts/train_custom.sh --dataset ./data/my_ds --gpus 8 --delta-action-dims 0,1,2
+
+# Reference frame: first (default, state[0] = current observation) or last
+bash scripts/train_custom.sh --dataset ./data/my_ds --gpus 8 \
+  --delta-action --delta-action-base last
+```
+
+For an existing task config (without regenerating it), pass the same flags with
+`--task`; the launcher appends the Hydra override for you:
+
+```bash
+bash scripts/train_custom.sh --task my_task --gpus 8 --delta-action
+
+# equivalent manual override (`++` adds the key if the config predates it)
+bash scripts/train_zero1.sh 8 task=my_task \
+  ++data.train.processor.delta_action_dims=[0,1,2,3,4,5]
+```
+
+What `--delta-action` does:
+
+- `FastWAMProcessor` prepends a `RelativeActionTransform`: the selected action
+  dims become `action - state_reference` (per-dim linear subtraction; the default
+  `first` reference is `state[..., :1]`, the current observation).
+- The selected dims are also written into `delta_action_dim_mask`, so padded
+  action steps are zeroed in delta space.
+- Normalization statistics are computed in **delta space**. Do not reuse a
+  `dataset_stats.json` produced from absolute actions.
+- At inference, `examples/infer_custom.py` and the WebSocket serving engine call
+  the transform's `backward`, converting predicted deltas back to absolute
+  actions before sending them to the robot.
+
+Notes and caveats:
+
+- `delta_action_dim_mask` alone is **not** a conversion switch; it only zeroes
+  padded timesteps. Real absolute→delta conversion requires `delta_action_dims`
+  (or an explicit `action_state_transforms` entry).
+- The conversion is a per-dim linear subtraction, so Euler-angle rotation dims
+  can wrap around ±π. Prefer converting position dims only
+  (`--delta-action-dims 0,1,2`), or switch rotations to quaternion / rotation-6D
+  before training.
+- `delta_action_dims` cannot be combined with an `action_state_transforms` entry
+  that changes the action dimension.
+- As an alternative to `--delta-action`, configure `RelativePoseTransform` (7-D
+  `xyz + quaternion` pose) or `RelativeJointTransform` (joint angles) under
+  `action_state_transforms` in `configs/data/*.yaml`. These expect a specific
+  layout and are not enabled by default.
+
+See `docs/custom_data_tutorial_zh.md` and `docs/fastwam_train_zh.md` for the
+full CLI reference.
+
 ## Inference with Your Trained Checkpoints
 
 The `mujoco` environment should ideally stay consistent with the LIBERO data version. Then run LIBERO evaluation:

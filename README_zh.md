@@ -388,6 +388,63 @@ bash scripts/train_zero1.sh 8 task=libero_uncond_2cam224_1e-4 max_steps=20000
 磁盘配额写满时的报错是 `OSError: [Errno 122] Disk quota exceeded`（在写 checkpoint 时触发），
 详见 `docs/fastwam_train_zh.md` 第 11 节。
 
+### 3) 使用 delta action 训练
+
+FastWAM **不会**自动做 absolute ↔ delta 转换：默认直接使用数据集 `action` 列的原始语义
+（经过可选 transform 和归一化）。LIBERO 存的是 delta EEF pose + 绝对 gripper，RoboTwin
+存的是绝对关节目标，而为自定义数据集生成的 `configs/data/autogen_*.yaml` 也保持数据集
+原本的语义（`delta_action_dims: null`、`action_state_transforms: null`）。
+
+如果数据集里存的是**绝对动作**，而控制器吃的是**增量动作**，在生成训练配置时开启 delta：
+
+```bash
+# 默认：位姿 0-5 维转 delta，夹爪 / 力 / 力矩保持绝对值
+bash scripts/train_custom.sh --dataset ./data/my_ds --gpus 8 --delta-action
+
+# 只转换指定维度
+bash scripts/train_custom.sh --dataset ./data/my_ds --gpus 8 --delta-action-dims 0,1,2
+
+# 参考帧：first（默认，state[0] 当前观测）或 last（观测窗口末帧）
+bash scripts/train_custom.sh --dataset ./data/my_ds --gpus 8 \
+  --delta-action --delta-action-base last
+```
+
+如果已有 task 配置、不想重新生成，用 `--task` 模式传同样的参数，脚本会自动追加
+Hydra override：
+
+```bash
+bash scripts/train_custom.sh --task my_task --gpus 8 --delta-action
+
+# 等价的手动 override（`++` 在配置里还没有该 key 时也能添加）
+bash scripts/train_zero1.sh 8 task=my_task \
+  ++data.train.processor.delta_action_dims=[0,1,2,3,4,5]
+```
+
+`--delta-action` 具体做了什么：
+
+- `FastWAMProcessor` 会在 transform 队首插入 `RelativeActionTransform`，把选中的
+  action 维改成 `action - 参考观测`（逐维线性相减；默认 `first` 参考
+  `state[..., :1]`，即当前观测）。
+- 选中的维度会自动写入 `delta_action_dim_mask`，padding 时间步的 delta 置零。
+- 归一化统计在 **delta 空间**重新计算。**不要**复用按 absolute 动作算出来的
+  `dataset_stats.json`。
+- 推理侧 `examples/infer_custom.py` 和 WebSocket serving engine 会调用 transform 的
+  `backward`，把模型输出的 delta 还原成绝对动作再下发给机器人。
+
+注意事项：
+
+- `delta_action_dim_mask` 单独使用**不是**转换开关，它只负责 padding 置零。真正做
+  absolute→delta 转换的是 `delta_action_dims`（或显式配置的
+  `action_state_transforms`）。
+- 转换是逐维线性相减，Euler 角在 ±π 附近会回绕。建议只转位置维
+  （`--delta-action-dims 0,1,2`），或者先把旋转转成四元数 / rotation-6D 再训练。
+- `delta_action_dims` 不能和会改变 action 维度的 `action_state_transforms` 同时使用。
+- 除了 `--delta-action`，也可以在 `configs/data/*.yaml` 的 `action_state_transforms`
+  里配置 `RelativePoseTransform`（7 维 `xyz + 四元数`位姿）或
+  `RelativeJointTransform`（关节角）。它们对数据格式有要求，且默认不启用。
+
+完整 CLI 说明见 `docs/custom_data_tutorial_zh.md` 和 `docs/fastwam_train_zh.md`。
+
 ## 使用自己训练的权重推理
 
 `mujoco` 环境和 LIBERO 数据版本相关，最好保持一致。之后再运行 LIBERO 评测：
